@@ -1,0 +1,35 @@
+name: VideoDownloader
+options:
+  bundleIdPrefix: com.n7ess
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  VideoDownloader:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    resources:
+      - Assets.xcassets
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: 视频下载
+        UILaunchScreen: {}
+        NSPhotoLibraryAddUsageDescription: 下载的视频和图片直接保存到你的相册
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.n7ess.videodownloader
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGNING_ALLOWED: "NO"
