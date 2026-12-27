@@ -1,0 +1,59 @@
+name: Build unsigned IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate app icon
+        run: |
+          python3 - <<'PY'
+          import zlib, struct
+          W=H=1024
+          raw=b""
+          for y in range(H):
+              raw+=b"\x00"+bytes([20,120,240])*W
+          def chunk(t,d):
+              c=struct.pack(">I",len(d))+t+d
+              return c+struct.pack(">I",zlib.crc32(t+d)&0xffffffff)
+          png=b"\x89PNG\r\n\x1a\n"
+          png+=chunk(b"IHDR",struct.pack(">IIBBBBB",W,H,8,2,0,0,0))
+          png+=chunk(b"IDAT",zlib.compress(raw))
+          png+=chunk(b"IEND",b"")
+          open("Assets.xcassets/AppIcon.appiconset/icon-1024.png","wb").write(png)
+          PY
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build unsigned
+        run: |
+          xcodebuild -project VideoDownloader.xcodeproj -scheme VideoDownloader \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/VideoDownloader.app Payload/
+          zip -r VideoDownloader-unsigned.ipa Payload
+          ls -lh VideoDownloader-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoDownloader-unsigned
+          path: VideoDownloader-unsigned.ipa
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" VideoDownloader-unsigned.ipa \
+            --title "视频下载 $TAG" \
+            --notes "未签名 IPA。用你的签名软件签名后安装。下载完直接存相册，可后台下载。" \
+            || gh release upload "$TAG" VideoDownloader-unsigned.ipa --clobber
