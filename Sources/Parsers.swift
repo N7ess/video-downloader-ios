@@ -275,31 +275,98 @@ enum Parsers {
                            thumbnail: thumb, variants: variants, images: images)
     }
 
-    // MARK: Instagram (embed page, best effort)
+    // MARK: Instagram
+    // embed 页里数据是双重转义的 JSON: \"video_url\":\"https:\\\/...\"，
+    // 直接按 "video_url":"..." 找永远找不到（旧版必失败的原因）。
+    // 先还原转义再提取；embed 拿不到时走 Cobalt 社区实例兜底（空间同款路线）。
     static func instagram(_ url: URL) async throws -> ParseResult {
         guard let code = regexFirst(#"/(?:p|reel|reels|tv)/([\w-]+)"#, in: url.absoluteString) else {
             throw ParseError.msg("IG 链接不对")
         }
+        if let result = try? await instagramEmbed(code: code) { return result }
+        if let result = try? await instagramCobalt(url) { return result }
+        throw ParseError.msg("IG 解析失败（私密账号或被限制），可在空间里下")
+    }
+
+    static func instagramEmbed(code: String) async throws -> ParseResult {
         let embed = URL(string: "https://www.instagram.com/p/\(code)/embed/captioned/")!
         let (data, _) = try await httpGet(embed, referer: "https://www.instagram.com/")
         let html = String(decoding: data, as: UTF8.self)
+        let norm = html
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\\\/", with: "/")
+            .replacingOccurrences(of: "\\/", with: "/")
+        var seen = Set<String>()
         var variants: [MediaVariant] = []
-        var images: [MediaVariant] = []
-        if let v = regexFirst(#""video_url":"([^"]+)""#, in: html),
-           let link = URL(string: unescapeJSON(v)) {
-            variants.append(MediaVariant(label: "视频", url: link, kind: .video,
+        for v in regexAll(#""video_url":"([^"]+)""#, in: norm) {
+            let clean = unescapeJSON(v).replacingOccurrences(of: "\\", with: "")
+            guard seen.insert(clean).inserted, let link = URL(string: clean) else { continue }
+            variants.append(MediaVariant(label: variants.isEmpty ? "视频" : "视频 \(variants.count + 1)",
+                                         url: link, kind: .video,
                                          referer: "https://www.instagram.com/"))
         }
-        if let img = regexFirst(#""display_url":"([^"]+)""#, in: html),
-           let link = URL(string: unescapeJSON(img)) {
-            images.append(MediaVariant(label: "图片 1", url: link, kind: .image,
-                                       referer: "https://www.instagram.com/"))
+        var displays: [URL] = []
+        for img in regexAll(#""display_url":"([^"]+)""#, in: norm) {
+            let clean = unescapeJSON(img).replacingOccurrences(of: "\\", with: "")
+            guard seen.insert(clean).inserted, let link = URL(string: clean) else { continue }
+            displays.append(link)
         }
-        if variants.isEmpty && images.isEmpty {
-            throw ParseError.msg("IG 解析失败（私密账号或被限制），可在空间里下")
+        if variants.isEmpty && displays.isEmpty {
+            throw ParseError.msg("IG embed 没拿到媒体")
         }
-        return ParseResult(title: "Instagram", author: "", platform: "IG",
-                           thumbnail: images.first?.url, variants: variants, images: images)
+        let author = regexFirst(#""username":"([^"]+)""#, in: norm) ?? ""
+        // 有视频时 display_url 是封面；纯图片帖才把 display_url 当图片列出
+        let images = variants.isEmpty
+            ? displays.enumerated().map { i, link in
+                MediaVariant(label: "图片 \(i + 1)", url: link, kind: .image,
+                             referer: "https://www.instagram.com/")
+              }
+            : []
+        return ParseResult(title: author.isEmpty ? "Instagram" : "@\(author) 的 IG 帖子",
+                           author: author, platform: "IG",
+                           thumbnail: displays.first, variants: variants, images: images)
+    }
+
+    // Cobalt 社区实例兜底（空间同款路线，实例可能失效，逐个试）
+    static func instagramCobalt(_ url: URL) async throws -> ParseResult {
+        let instances = [
+            "https://cobaltapi.squair.xyz",
+            "https://api.cobalt.liubquanti.click",
+            "https://cobaltapi.cjs.nz",
+            "https://cobaltapi.kittycat.boo",
+        ]
+        for base in instances {
+            guard let api = URL(string: base + "/") else { continue }
+            var req = URLRequest(url: api)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 8
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["url": url.absoluteString])
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+            var variants: [MediaVariant] = []
+            var images: [MediaVariant] = []
+            if let u = root["url"] as? String, let link = URL(string: u) {
+                variants.append(MediaVariant(label: "视频", url: link, kind: .video))
+            }
+            if let picker = root["picker"] as? [[String: Any]] {
+                for item in picker {
+                    guard let u = item["url"] as? String, let link = URL(string: u) else { continue }
+                    if (item["type"] as? String) == "photo" {
+                        images.append(MediaVariant(label: "图片 \(images.count + 1)", url: link, kind: .image))
+                    } else {
+                        variants.append(MediaVariant(label: "视频 \(variants.count + 1)", url: link, kind: .video))
+                    }
+                }
+            }
+            if !variants.isEmpty || !images.isEmpty {
+                return ParseResult(title: "Instagram", author: "", platform: "IG",
+                                   thumbnail: images.first?.url, variants: variants, images: images)
+            }
+        }
+        throw ParseError.msg("IG Cobalt 兜底也没拿到")
     }
 
     // MARK: YouTube (innertube, muxed formats)
