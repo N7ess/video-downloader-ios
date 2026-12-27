@@ -62,35 +62,110 @@ enum Parsers {
     }
 
     // MARK: Pornhub
+    // 页面里是 flashvars JSON: "mediaDefinitions":[...]（不是 mediaDefinitions = [...]）。
+    // 站点会间歇给拦截页/跳首页：先访首页拿 cookie，cn/www 轮换重试。
     static func pornhub(_ url: URL) async throws -> ParseResult {
-        let (data, _) = try await httpGet(url, referer: "https://www.pornhub.com/")
-        let html = String(decoding: data, as: UTF8.self)
+        let viewkey = regexFirst(#"viewkey=([\w]+)"#, in: url.absoluteString) ?? ""
+        let hosts = ["cn.pornhub.com", "www.pornhub.com"]
+        var lastError = "Pornhub 解析失败，可能需要重试或链接失效"
+        for attempt in 0..<6 {
+            let host = hosts[attempt % hosts.count]
+            let page = viewkey.isEmpty ? url
+                : URL(string: "https://\(host)/view_video.php?viewkey=\(viewkey)")!
+            do {
+                _ = try? await httpGet(URL(string: "https://\(host)/")!, referer: "https://\(host)/")
+                let (data, _) = try await httpGet(page, referer: "https://\(host)/")
+                let html = String(decoding: data, as: UTF8.self)
+                if let result = try await parsePornhubHTML(html, host: host) { return result }
+                lastError = "Pornhub 被站点拦截，正在重试"
+            } catch let e as ParseError {
+                lastError = e.errorDescription ?? lastError
+            } catch {
+                lastError = "Pornhub 网络失败，正在重试"
+            }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+        }
+        throw ParseError.msg(lastError + "，请再点一次解析")
+    }
+
+    static func parsePornhubHTML(_ html: String, host: String) async throws -> ParseResult? {
+        guard let arr = extractMediaDefinitions(html) else { return nil }
         let title = regexFirst(#"property="og:title" content="([^"]+)""#, in: html) ?? "Pornhub 视频"
-        let thumb = regexFirst(#"property="og:image" content="([^"]+)""#, in: html).flatMap { URL(string: unescapeJSON($0)) }
-        var variants: [MediaVariant] = []
-        if let raw = regexFirst(#"mediaDefinitions\s*=\s*(\[.*?\]);"#, in: html),
-           let arr = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String: Any]] {
-            for item in arr {
-                guard let u = item["videoUrl"] as? String, !u.isEmpty, let link = URL(string: u) else { continue }
-                let format = (item["format"] as? String ?? "").lowercased()
-                let quality = "\(item["quality"] ?? "")"
-                let w = item["width"] as? Int ?? 0
-                let h = item["height"] as? Int ?? 0
-                let label = quality.isEmpty ? (h > 0 ? "\(h)p" : format.uppercased()) : "\(quality)p"
-                if format == "mp4" {
-                    variants.append(MediaVariant(label: label, url: link, kind: .video,
-                                                 detail: w > 0 ? "\(w)×\(h) 直链" : "直链",
-                                                 referer: "https://www.pornhub.com/"))
-                } else if format == "hls" {
-                    variants.append(contentsOf: try await hlsVariants(master: link, referer: "https://www.pornhub.com/"))
+        let thumb = regexFirst(#"property="og:image" content="([^"]+)""#, in: html)
+            .flatMap { URL(string: unescapeJSON($0)) }
+        var mp4: [MediaVariant] = []
+        var hls: [MediaVariant] = []
+        for item in arr {
+            guard let u = item["videoUrl"] as? String, !u.isEmpty,
+                  let link = URL(string: unescapeJSON(u)) else { continue }
+            let format = (item["format"] as? String ?? "").lowercased()
+            if format == "mp4" {
+                if (item["remote"] as? Bool) == true || u.contains("get_media") {
+                    // remote mp4 入口返回 JSON 数组，里面才是各清晰度直链
+                    if let (d, _) = try? await httpGet(link, referer: "https://\(host)/"),
+                       let list = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
+                        for sub in list { if let v = pornhubVariant(sub, host: host) { mp4.append(v) } }
+                    }
+                } else if let v = pornhubVariant(item, host: host) {
+                    mp4.append(v)
                 }
+            } else if format == "hls", let v = pornhubVariant(item, host: host, kind: .hls) {
+                hls.append(v)
             }
         }
-        // Prefer direct mp4; keep hls as fallback entries after
-        variants = dedupe(variants)
-        if variants.isEmpty { throw ParseError.msg("Pornhub 解析失败，可能需要重试或链接失效") }
+        // MP4 直链优先，同清晰度不重复列 HLS；按清晰度从高到低
+        var seen = Set<String>()
+        var variants: [MediaVariant] = []
+        for v in (mp4 + hls).sorted(by: { qualityNum($0.label) > qualityNum($1.label) }) {
+            if seen.insert(v.label).inserted { variants.append(v) }
+        }
+        if variants.isEmpty { return nil }
         return ParseResult(title: unescapeJSON(title), author: "", platform: "Pornhub",
                            thumbnail: thumb, variants: variants, images: [])
+    }
+
+    static func pornhubVariant(_ item: [String: Any], host: String,
+                               kind: MediaKind = .video) -> MediaVariant? {
+        guard let u = item["videoUrl"] as? String, !u.isEmpty,
+              let link = URL(string: unescapeJSON(u)) else { return nil }
+        let h = item["height"] as? Int ?? 0
+        let w = item["width"] as? Int ?? 0
+        let q = item["quality"] as? String ?? ""
+        let label = !q.isEmpty ? "\(q)p" : (h > 0 ? "\(h)p" : "视频")
+        return MediaVariant(label: label, url: link, kind: kind,
+                            detail: w > 0 ? "\(w)×\(h) \(kind == .hls ? "HLS" : "直链")" : "",
+                            referer: "https://\(host)/")
+    }
+
+    static func qualityNum(_ label: String) -> Int {
+        Int(label.filter { $0.isNumber }) ?? 0
+    }
+
+    // 平衡括号提取 "mediaDefinitions":[...] 或 mediaDefinitions = [...]
+    static func extractMediaDefinitions(_ html: String) -> [[String: Any]]? {
+        guard let keyRange = html.range(of: "mediaDefinitions") else { return nil }
+        let rest = html[keyRange.upperBound...]
+        guard let open = rest.firstIndex(of: "[") else { return nil }
+        var depth = 0, inString = false, escaped = false
+        var idx = open
+        while idx < rest.endIndex {
+            let c = rest[idx]
+            if inString {
+                if escaped { escaped = false }
+                else if c == "\\" { escaped = true }
+                else if c == "\"" { inString = false }
+            } else if c == "\"" { inString = true }
+            else if c == "[" || c == "{" { depth += 1 }
+            else if c == "]" || c == "}" {
+                depth -= 1
+                if depth == 0 {
+                    let raw = String(rest[open...idx])
+                    return try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String: Any]]
+                }
+            }
+            idx = rest.index(after: idx)
+        }
+        return nil
     }
 
     static func hlsVariants(master: URL, referer: String?) async throws -> [MediaVariant] {

@@ -31,6 +31,7 @@ func httpGet(_ url: URL, referer: String? = nil, ua: String = mobileUA) async th
     var req = URLRequest(url: url)
     req.setValue(ua, forHTTPHeaderField: "User-Agent")
     req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+    req.setValue("text/html,application/xhtml+xml,application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
     if let referer { req.setValue(referer, forHTTPHeaderField: "Referer") }
     req.timeoutInterval = 30
     let (data, resp) = try await URLSession.shared.data(for: req)
