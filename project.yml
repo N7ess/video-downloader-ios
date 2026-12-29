@@ -17,7 +17,6 @@ targets:
       - Sources
     resources:
       - Assets.xcassets
-      - Resources
     info:
       path: Info.plist
       properties:

@@ -144,8 +144,7 @@ struct VoicePlayerView: View {
         for name in names {
             let dest = voicesDir.appendingPathComponent(name + ".mp3")
             if FileManager.default.fileExists(atPath: dest.path) { continue }
-            guard let src = Bundle.main.url(forResource: name, withExtension: "b64"),
-                  let text = try? String(contentsOf: src, encoding: .utf8),
+            guard let text = BundledVoices.data[name],
                   let data = Data(base64Encoded: text, options: .ignoreUnknownCharacters)
             else { continue }
             try? data.write(to: dest)
