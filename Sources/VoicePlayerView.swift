@@ -15,9 +15,63 @@ final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var playingName = ""
     private var audioPlayer: AVAudioPlayer?
     private var timer: Timer?
+    private var watchdog: Timer?
+    private var shouldBePlaying = false
+    private var currentItem: VoiceItem?
+
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleInterruption(_:)),
+            name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification, object: nil)
+    }
+
+    static func configureSession() {
+        let session = AVAudioSession.sharedInstance()
+        // playAndRecord + mixWithOthers: 微信录音抢会话时尽量不被中断/压停
+        try? session.setCategory(.playAndRecord, mode: .default,
+                                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
+        try? session.setActive(true, options: [])
+        try? session.overrideOutputAudioPort(.speaker)
+    }
+
+    @objc private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        if type == .began {
+            // 被微信等打断：稍等后尝试恢复，不等 ended（ended 时录音已结束）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.resumeIfNeeded()
+            }
+        } else if type == .ended {
+            resumeIfNeeded()
+        }
+    }
+
+    @objc private func handleRouteChange(_ note: Notification) {
+        if shouldBePlaying { resumeIfNeeded() }
+    }
+
+    private func resumeIfNeeded() {
+        guard shouldBePlaying, let player = audioPlayer, !player.isPlaying else { return }
+        Self.configureSession()
+        player.volume = 1.0
+        player.play()
+        if player.isPlaying {
+            DispatchQueue.main.async { self.status = "播放中（已恢复）：\(self.playingName)" }
+        }
+    }
 
     func playAfterCountdown(_ item: VoiceItem) {
+        // playAndRecord 需要录音权限，先请求（只弹一次）
+        AVAudioSession.sharedInstance().requestRecordPermission { _ in }
+        Self.configureSession()
         stop()
+        currentItem = item
         countdown = 3
         status = "3秒后播放，切到微信按住录音"
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
@@ -35,14 +89,14 @@ final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func start(_ item: VoiceItem) {
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
-            try session.setActive(true)
+            Self.configureSession()
             audioPlayer = try AVAudioPlayer(contentsOf: item.url)
             audioPlayer?.delegate = self
             audioPlayer?.volume = 1.0
             audioPlayer?.prepareToPlay()
+            shouldBePlaying = true
             audioPlayer?.play()
+            startWatchdog()
             playingName = item.name
             status = "播放中：\(item.name)"
         } catch {
@@ -50,7 +104,17 @@ final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    private func startWatchdog() {
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.resumeIfNeeded()
+        }
+        if let watchdog { RunLoop.main.add(watchdog, forMode: .common) }
+    }
+
     func stop() {
+        shouldBePlaying = false
+        watchdog?.invalidate(); watchdog = nil
         timer?.invalidate(); timer = nil
         countdown = 0
         audioPlayer?.stop(); audioPlayer = nil
@@ -59,7 +123,11 @@ final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async { self.playingName = ""; self.status = "播放完" }
+        DispatchQueue.main.async {
+            self.shouldBePlaying = false
+            self.watchdog?.invalidate(); self.watchdog = nil
+            self.playingName = ""; self.status = "播放完"
+        }
     }
 }
 
@@ -78,7 +146,7 @@ struct VoicePlayerView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Text("点一条，3秒后后台播放。切到微信按住语音录制，扬声器声音会被录成语音条。音量开最大，地方安静点。")
+                Text("点一条，3秒后后台播放。切到微信按住语音录制，扬声器声音会被录成语音条。音量开最大，地方安静点。若切微信后没声：先按住微信录音，再切回来点播放。")
                     .font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
 

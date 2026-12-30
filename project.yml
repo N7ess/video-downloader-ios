@@ -25,6 +25,7 @@ targets:
         UIBackgroundModes:
           - audio
         NSPhotoLibraryAddUsageDescription: 下载的视频和图片直接保存到你的相册
+        NSMicrophoneUsageDescription: 语音播放时保持扬声器出声，不被微信录音中断
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         UISupportedInterfaceOrientations:
